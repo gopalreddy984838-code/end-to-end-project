@@ -1,0 +1,10 @@
+aws_region       = "ap-south-1"
+project_name     = "waypoint-travel"
+cluster_name     = "waypoint-travel-eks"
+kubernetes_version = "1.33"
+github_org       = "YOUR_GITHUB_USERNAME_OR_ORG"
+github_repo      = "YOUR_REPOSITORY_NAME"
+node_instance_types = ["t3.medium"]
+node_desired_size   = 2
+node_min_size       = 1
+node_max_size       = 3

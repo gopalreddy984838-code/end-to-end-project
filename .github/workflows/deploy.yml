@@ -1,0 +1,104 @@
+name: Build and deploy to AWS EKS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  EKS_CLUSTER_NAME: waypoint-travel-eks
+  K8S_NAMESPACE: waypoint
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Backend tests
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          pytest -q
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Frontend build check
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+  build-push-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ACTIONS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push backend image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t "$REGISTRY/waypoint-travel-backend:$IMAGE_TAG" ./backend
+          docker push "$REGISTRY/waypoint-travel-backend:$IMAGE_TAG"
+
+      - name: Build and push frontend image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build             --build-arg VITE_API_BASE_URL=/api/v1             -t "$REGISTRY/waypoint-travel-frontend:$IMAGE_TAG" ./frontend
+          docker push "$REGISTRY/waypoint-travel-frontend:$IMAGE_TAG"
+
+      - name: Configure kubectl
+        run: |
+          aws eks update-kubeconfig             --region "$AWS_REGION"             --name "$EKS_CLUSTER_NAME"
+
+      - name: Create namespace and application secrets
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          AVIATION_STACK_API_KEY: ${{ secrets.AVIATION_STACK_API_KEY }}
+          OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
+          LOGFIRE_TOKEN: ${{ secrets.LOGFIRE_TOKEN }}
+          LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+          LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+          LANGFUSE_HOST: ${{ vars.LANGFUSE_HOST }}
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl -n "$K8S_NAMESPACE" create secret generic travel-backend-secrets             --from-literal=GROQ_API_KEY="$GROQ_API_KEY"             --from-literal=OPENAI_API_KEY="$OPENAI_API_KEY"             --from-literal=TAVILY_API_KEY="$TAVILY_API_KEY"             --from-literal=AVIATION_STACK_API_KEY="$AVIATION_STACK_API_KEY"             --from-literal=OPENWEATHER_API_KEY="$OPENWEATHER_API_KEY"             --from-literal=LOGFIRE_TOKEN="$LOGFIRE_TOKEN"             --from-literal=LANGFUSE_PUBLIC_KEY="$LANGFUSE_PUBLIC_KEY"             --from-literal=LANGFUSE_SECRET_KEY="$LANGFUSE_SECRET_KEY"             --from-literal=LANGFUSE_HOST="${LANGFUSE_HOST:-https://cloud.langfuse.com}"             --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Deploy application
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          sed "s|BACKEND_IMAGE|$REGISTRY/waypoint-travel-backend:$IMAGE_TAG|g" k8s/backend.yaml | kubectl apply -f -
+          sed "s|FRONTEND_IMAGE|$REGISTRY/waypoint-travel-frontend:$IMAGE_TAG|g" k8s/frontend.yaml | kubectl apply -f -
+          kubectl -n "$K8S_NAMESPACE" rollout status deployment/travel-backend --timeout=300s
+          kubectl -n "$K8S_NAMESPACE" rollout status deployment/travel-frontend --timeout=300s
+
+      - name: Show frontend LoadBalancer address
+        run: |
+          kubectl -n "$K8S_NAMESPACE" get svc travel-frontend
